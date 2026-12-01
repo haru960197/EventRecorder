@@ -1,18 +1,22 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 // Metavision HAL headers
 #include <metavision/hal/device/device.h>
@@ -22,11 +26,18 @@
 #include <metavision/hal/utils/device_config.h>
 
 #ifdef __linux__
+#include <cstdint>
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
 
 namespace {
+
+constexpr float MASK_WARMUP_SEC = 5.0f; // Sensor stabilization wait before applying mask
 
 volatile std::sig_atomic_t g_interrupted = 0;
 
@@ -51,6 +62,271 @@ void setup_signal_handlers()
   std::signal(SIGTERM, handle_signal);
 #endif
 }
+
+// ============================================================
+// V4L2 pixel mask structures for GenX320
+// (Matching Prophesee driver definitions)
+// ============================================================
+#ifdef __linux__
+
+struct PixelRow
+{
+  bool dirty;
+  // 3 bytes padding inserted automatically before vectors
+  uint32_t vectors[10]; // 320 bits = 32 bits * 10
+};
+
+struct PixelGrid
+{
+  uint32_t width;
+  uint32_t height;
+  PixelRow rows[320];
+};
+
+// V4L2 control IDs (using unique names to avoid collision with kernel macros)
+constexpr uint32_t PSEE_ROI_CLASS = 0x4000;
+constexpr uint32_t PSEE_CID_ROI_CTRL = V4L2_CID_USER_BASE | PSEE_ROI_CLASS;
+constexpr uint32_t GENX320_CID_ROI_PIXEL_ARRAY = PSEE_CID_ROI_CTRL + 8;
+
+unsigned long make_iowr(unsigned char type, unsigned int nr, size_t size)
+{
+  return (3UL << 30) | (static_cast<unsigned long>(size) << 16) | (static_cast<unsigned long>(type) << 8) | nr;
+}
+
+/// Find the GenX320 sensor V4L2 sub-device path.
+std::string find_sensor_subdev()
+{
+  const std::string base = "/sys/class/video4linux";
+  DIR *dir = opendir(base.c_str());
+  if (!dir)
+  {
+    return "";
+  }
+
+  struct dirent *entry;
+  while ((entry = readdir(dir)) != nullptr)
+  {
+    std::string name_str(entry->d_name);
+    if (name_str.find("v4l-subdev") == std::string::npos)
+    {
+      continue;
+    }
+
+    std::string name_path = base + "/" + name_str + "/name";
+    std::ifstream ifs(name_path);
+    if (!ifs.is_open())
+    {
+      continue;
+    }
+
+    std::string sensor_name;
+    std::getline(ifs, sensor_name);
+    ifs.close();
+
+    std::string lower = sensor_name;
+    for (auto &c : lower)
+    {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+
+    if (lower.find("genx320") != std::string::npos ||
+        lower.find("psee") != std::string::npos ||
+        lower.find("imx636") != std::string::npos)
+    {
+      closedir(dir);
+      std::string dev_path = "/dev/" + name_str;
+      std::cout << "[INFO] Discovered sensor subdevice: " << dev_path
+                << " (" << sensor_name << ")" << std::endl;
+      return dev_path;
+    }
+  }
+  closedir(dir);
+  return "";
+}
+
+/// Apply V4L2 pixel mask to disable hot pixels on the sensor.
+bool apply_hotpixel_mask(const std::vector<std::pair<int, int>> &hot_pixels)
+{
+  std::string dev_path = find_sensor_subdev();
+  if (dev_path.empty())
+  {
+    dev_path = "/dev/v4l-subdev0";
+    std::cerr << "[WARN] Sensor subdevice not found. Falling back to: " << dev_path << std::endl;
+  }
+
+  // Build the pixel grid: all pixels active (bit=1), then clear hot pixel bits
+  PixelGrid grid{};
+  grid.width = 320;
+  grid.height = 320;
+
+  for (int y = 0; y < 320; ++y)
+  {
+    grid.rows[y].dirty = false;
+    for (int x = 0; x < 10; ++x)
+    {
+      grid.rows[y].vectors[x] = 0xFFFFFFFF;
+    }
+  }
+
+  int masked_count = 0;
+  for (const auto &[px, py] : hot_pixels)
+  {
+    if (px < 0 || px >= 320 || py < 0 || py >= 320)
+    {
+      std::cerr << "[WARN] Hot pixel (" << px << ", " << py
+                << ") is out of range [0, 320). Skipping." << std::endl;
+      continue;
+    }
+    const int vector_idx = px / 32;
+    const int bit_idx = px % 32;
+    grid.rows[py].vectors[vector_idx] &= ~(1u << bit_idx);
+    grid.rows[py].dirty = true;
+    ++masked_count;
+  }
+
+  std::cout << "[INFO] Masking " << masked_count << " hot pixel(s) via V4L2." << std::endl;
+
+  struct v4l2_ext_control ctrl{};
+  ctrl.id = GENX320_CID_ROI_PIXEL_ARRAY;
+  ctrl.size = sizeof(grid);
+  ctrl.ptr = &grid;
+
+  struct v4l2_ext_controls ctrls{};
+  ctrls.which = 0;
+  ctrls.count = 1;
+  ctrls.controls = &ctrl;
+
+  const unsigned long VIDIOC_S_EXT_CTRLS_CMD = make_iowr('V', 72, sizeof(ctrls));
+
+  const int fd = open(dev_path.c_str(), O_RDWR);
+  if (fd < 0)
+  {
+    std::cerr << "[ERROR] Failed to open V4L2 device: " << dev_path
+              << " (errno=" << errno << ")" << std::endl;
+    return false;
+  }
+
+  const int ret = ioctl(fd, VIDIOC_S_EXT_CTRLS_CMD, &ctrls);
+  close(fd);
+
+  if (ret < 0)
+  {
+    std::cerr << "[ERROR] V4L2 ioctl VIDIOC_S_EXT_CTRLS failed (errno=" << errno << ")." << std::endl;
+    return false;
+  }
+
+  std::cout << "[INFO] Hot pixel mask applied successfully." << std::endl;
+  return true;
+}
+
+// ============================================================
+// Hot pixel JSON loader (minimal hand-written parser)
+// ============================================================
+
+/// Resolve the path to config/hot_pixels.json relative to working directory or executable.
+std::string resolve_config_path(const char *argv0)
+{
+  std::vector<std::string> candidates = {
+      "config/hot_pixels.json",
+      "../config/hot_pixels.json",
+  };
+
+  if (argv0)
+  {
+    const std::string argv0_str(argv0);
+    const auto pos = argv0_str.rfind('/');
+    if (pos != std::string::npos)
+    {
+      const std::string exe_dir = argv0_str.substr(0, pos);
+      candidates.push_back(exe_dir + "/../config/hot_pixels.json");
+    }
+  }
+
+  for (const auto &path : candidates)
+  {
+    std::ifstream test(path);
+    if (test.good())
+    {
+      return path;
+    }
+  }
+  return "";
+}
+
+/// Parse config/hot_pixels.json and extract (x, y) pairs.
+bool load_hot_pixels(const std::string &path, std::vector<std::pair<int, int>> &out)
+{
+  std::ifstream ifs(path);
+  if (!ifs.is_open())
+  {
+    std::cerr << "[ERROR] Cannot open hot pixel config: " << path << std::endl;
+    return false;
+  }
+
+  std::string content((std::istreambuf_iterator<char>(ifs)),
+                      std::istreambuf_iterator<char>());
+  ifs.close();
+
+  out.clear();
+
+  size_t pos = 0;
+  while (pos < content.size())
+  {
+    pos = content.find('{', pos);
+    if (pos == std::string::npos)
+    {
+      break;
+    }
+
+    const size_t end = content.find('}', pos);
+    if (end == std::string::npos)
+    {
+      break;
+    }
+
+    const std::string obj = content.substr(pos, end - pos + 1);
+    pos = end + 1;
+
+    auto extract_int = [&](const std::string &key) -> std::pair<bool, int> {
+      const std::string pattern = "\"" + key + "\"";
+      size_t kp = obj.find(pattern);
+      if (kp == std::string::npos)
+      {
+        return {false, 0};
+      }
+      kp += pattern.size();
+      while (kp < obj.size() &&
+             (obj[kp] == ' ' || obj[kp] == ':' || obj[kp] == '\t' || obj[kp] == '\n' || obj[kp] == '\r'))
+      {
+        ++kp;
+      }
+      if (kp >= obj.size())
+      {
+        return {false, 0};
+      }
+      char *endp = nullptr;
+      const long val = std::strtol(obj.c_str() + kp, &endp, 10);
+      if (endp == obj.c_str() + kp)
+      {
+        return {false, 0};
+      }
+      return {true, static_cast<int>(val)};
+    };
+
+    auto [xok, xv] = extract_int("x");
+    auto [yok, yv] = extract_int("y");
+
+    if (xok && yok)
+    {
+      out.emplace_back(xv, yv);
+    }
+  }
+
+  std::cout << "[INFO] Loaded " << out.size() << " hot pixel(s) from: " << path << std::endl;
+  return !out.empty() || content.find("\"hot_pixels\"") != std::string::npos;
+}
+
+#endif // __linux__
 
 std::string trim_whitespace(const std::string &str)
 {
@@ -143,6 +419,9 @@ void print_usage(const char *prog)
             << "\n"
             << "Interactive continuous RAW event recorder.\n"
             << "Keeps the camera open and saves sequentially numbered files (000.raw, 001.raw, ...).\n"
+            << "If config/hot_pixels.json is found (Linux), waits " << MASK_WARMUP_SEC
+            << "s at startup, applies\n"
+            << "the hot pixel mask once via V4L2, and clears it on exit.\n"
             << "\n"
             << "Options:\n"
             << "  -t, --time <seconds>     Recording duration per capture in seconds (default: 3.0)\n"
@@ -151,7 +430,7 @@ void print_usage(const char *prog)
             << "\n"
             << "Controls while running:\n"
             << "  Enter                    Start recording the next numbered .raw file\n"
-            << "  q + Enter / Ctrl+C       Stop camera and exit\n"
+            << "  q + Enter / Ctrl+C       Clear mask (if applied), stop camera, and exit\n"
             << std::endl;
 }
 
@@ -227,7 +506,7 @@ int main(int argc, char *argv[])
 
   setup_signal_handlers();
 
-  // ---- Open device via Metavision HAL ----
+  // ---- 1. Open device via Metavision HAL ----
   std::cout << "[INFO] Opening camera via Metavision HAL..." << std::endl;
   Metavision::DeviceConfig device_config;
   device_config.enable_biases_range_check_bypass(true);
@@ -265,7 +544,36 @@ int main(int argc, char *argv[])
   std::cout << "[INFO] Output directory: " << output_dir << std::endl;
   std::cout << "[INFO] Duration per capture: " << recording_duration << "s" << std::endl;
 
-  // ---- Start event stream and background buffer consumer ----
+  // ---- 2. Load hot pixel mask configuration ----
+#ifndef __linux__
+  std::cerr << "[WARN] Hot pixel masking is only supported on Linux (V4L2)." << std::endl;
+#else
+  std::vector<std::pair<int, int>> hot_pixels;
+  const std::string config_path = resolve_config_path(argv[0]);
+  if (!config_path.empty())
+  {
+    if (load_hot_pixels(config_path, hot_pixels))
+    {
+      if (hot_pixels.empty())
+      {
+        std::cout << "[INFO] Hot pixel config loaded, but it is empty. Recording without mask." << std::endl;
+      }
+    }
+    else
+    {
+      std::cerr << "[WARN] Failed to load hot pixel data from: " << config_path
+                << ". Recording without mask." << std::endl;
+      hot_pixels.clear();
+    }
+  }
+  else
+  {
+    std::cerr << "[WARN] Hot pixel config not found (config/hot_pixels.json). "
+              << "Recording will proceed without hot pixel mask." << std::endl;
+  }
+#endif
+
+  // ---- 3. Start event stream and background buffer consumer ----
   i_events_stream->start();
 
   std::atomic<bool> stop_stream{false};
@@ -293,7 +601,38 @@ int main(int argc, char *argv[])
     }
   });
 
-  // ---- Interactive continuous recording loop ----
+  // ---- 4. Startup sensor stabilization and one-time hot pixel mask apply ----
+  bool mask_applied = false;
+#ifdef __linux__
+  if (!hot_pixels.empty())
+  {
+    std::cout << "[INFO] Waiting " << MASK_WARMUP_SEC
+              << "s for sensor stabilization before applying hot pixel mask..." << std::endl;
+    const auto warmup_start = std::chrono::steady_clock::now();
+    const auto warmup_duration = std::chrono::duration<float>(MASK_WARMUP_SEC);
+
+    while (!g_interrupted && !stream_error.load())
+    {
+      const auto elapsed = std::chrono::steady_clock::now() - warmup_start;
+      if (elapsed >= warmup_duration)
+      {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    if (!g_interrupted && !stream_error.load())
+    {
+      mask_applied = apply_hotpixel_mask(hot_pixels);
+      if (!mask_applied)
+      {
+        std::cerr << "[WARN] Continuing without hot pixel mask." << std::endl;
+      }
+    }
+  }
+#endif
+
+  // ---- 5. Interactive continuous recording loop ----
   size_t recorded_count = 0;
   const auto target_duration = std::chrono::duration<float>(recording_duration);
 
@@ -378,7 +717,18 @@ int main(int argc, char *argv[])
     }
   }
 
-  // ---- Cleanup (stop thread before stopping stream) ----
+  // ---- 6. Clear mask on exit and stop stream ----
+#ifdef __linux__
+  if (mask_applied)
+  {
+    std::cout << "[INFO] Clearing hot pixel mask..." << std::endl;
+    std::vector<std::pair<int, int>> empty_list;
+    apply_hotpixel_mask(empty_list);
+  }
+#else
+  (void)mask_applied;
+#endif
+
   stop_stream.store(true);
   if (stream_thread.joinable())
   {
