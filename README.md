@@ -42,9 +42,47 @@ cmake --build . --config Release
 The program keeps the camera open via Metavision HAL and records EVT3 `.raw` files sequentially:
 
 - **Enter**: Record the next numbered file (`000.raw`, `001.raw`, ...). The next index is automatically determined from existing numeric `.raw` files in the output directory (`max + 1`).
-- **`q` + Enter** or **`Ctrl+C`**: Stop the camera stream and exit safely.
+- **`q` + Enter** or **`Ctrl+C`**: Clear the hot pixel mask (if applied), stop the camera stream, and exit safely.
 
-### 4. Decode the output file
+#### Hot Pixel Masking
+
+On Linux, the program automatically checks for `config/hot_pixels.json` at startup:
+
+1. If `config/hot_pixels.json` is found and non-empty, it waits **5 seconds** for sensor stabilization after starting the stream and applies the hot pixel mask **once** via V4L2.
+2. Once ready, each **Enter** press records immediately for `-t` seconds without additional warm-up or cool-down delays while keeping the mask active.
+3. On exit (`q` + Enter or `Ctrl+C`), the mask is cleared automatically.
+
+If `config/hot_pixels.json` is not found (or empty), the 5-second wait is skipped and recording proceeds without a mask.
+
+### 4. Hot Pixel Calibration
+
+Before running the program with hot pixel masking, you need to identify the hot pixels on your sensor. Run the calibration script in a **light-shielded** environment:
+
+```bash
+# Run 5 measurements (default)
+./scripts/calibrate_hot_pixels.sh
+
+# Run 10 measurements for higher confidence
+./scripts/calibrate_hot_pixels.sh -n 10
+```
+
+The script will:
+1. Launch `metavision_active_pixel_detection` (press **Space** in the GUI to complete each measurement)
+2. Repeat the measurement the specified number of times
+3. Parse all results and identify pixels that appear in **every** measurement as hot pixels
+4. Save the result to `config/hot_pixels.json`
+
+You can also run the parser independently:
+
+```bash
+# Parse txt files from a directory
+python3 scripts/parse_hot_pixels.py /path/to/txt_files/ -o config/hot_pixels.json
+
+# Parse specific files
+python3 scripts/parse_hot_pixels.py file1.txt file2.txt file3.txt -o config/hot_pixels.json
+```
+
+### 5. Decode the output file
 
 ```bash
 metavision_evt3_raw_file_decoder /path/to/000.raw /path/to/000.csv
