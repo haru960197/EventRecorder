@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "recording_config.hpp"
+
 // Metavision HAL headers
 #include <metavision/hal/device/device.h>
 #include <metavision/hal/device/device_discovery.h>
@@ -223,36 +225,6 @@ bool apply_hotpixel_mask(const std::vector<std::pair<int, int>> &hot_pixels)
 // Hot pixel JSON loader (minimal hand-written parser)
 // ============================================================
 
-/// Resolve the path to config/hot_pixels.json relative to working directory or executable.
-std::string resolve_config_path(const char *argv0)
-{
-  std::vector<std::string> candidates = {
-      "config/hot_pixels.json",
-      "../config/hot_pixels.json",
-  };
-
-  if (argv0)
-  {
-    const std::string argv0_str(argv0);
-    const auto pos = argv0_str.rfind('/');
-    if (pos != std::string::npos)
-    {
-      const std::string exe_dir = argv0_str.substr(0, pos);
-      candidates.push_back(exe_dir + "/../config/hot_pixels.json");
-    }
-  }
-
-  for (const auto &path : candidates)
-  {
-    std::ifstream test(path);
-    if (test.good())
-    {
-      return path;
-    }
-  }
-  return "";
-}
-
 /// Parse config/hot_pixels.json and extract (x, y) pairs.
 bool load_hot_pixels(const std::string &path, std::vector<std::pair<int, int>> &out)
 {
@@ -343,66 +315,6 @@ std::string trim_whitespace(const std::string &str)
   return std::string(first, last);
 }
 
-bool is_all_ascii_digits(const std::string &str)
-{
-  if (str.empty())
-  {
-    return false;
-  }
-  return std::all_of(str.begin(), str.end(), [](unsigned char ch) {
-    return std::isdigit(ch) != 0;
-  });
-}
-
-/// Scan output_dir for existing numeric .raw files and return the next NNN.raw path.
-std::filesystem::path get_next_raw_path(const std::filesystem::path &output_dir)
-{
-  long long max_index = -1;
-  std::error_code ec;
-
-  for (const auto &entry : std::filesystem::directory_iterator(output_dir, ec))
-  {
-    if (ec)
-    {
-      break;
-    }
-    if (!entry.is_regular_file(ec))
-    {
-      continue;
-    }
-
-    const std::filesystem::path p = entry.path();
-    if (p.extension() != ".raw")
-    {
-      continue;
-    }
-
-    const std::string stem = p.stem().string();
-    if (!is_all_ascii_digits(stem))
-    {
-      continue;
-    }
-
-    try
-    {
-      const long long value = std::stoll(stem);
-      if (value > max_index)
-      {
-        max_index = value;
-      }
-    }
-    catch (const std::exception &)
-    {
-      // Ignore filenames whose numeric value overflows long long
-    }
-  }
-
-  const long long next_index = max_index + 1;
-  std::ostringstream oss;
-  oss << std::setw(3) << std::setfill('0') << next_index << ".raw";
-  return (output_dir / oss.str()).lexically_normal();
-}
-
 void flush_stdin_if_tty()
 {
 #ifdef __linux__
@@ -418,7 +330,10 @@ void print_usage(const char *prog)
   std::cout << "Usage: " << prog << " [OPTIONS]\n"
             << "\n"
             << "Interactive continuous RAW event recorder.\n"
-            << "Keeps the camera open and saves sequentially numbered files (000.raw, 001.raw, ...).\n"
+            << "Keeps the camera open and saves files in class rotation\n"
+            << "(e.g. disgust_000.raw -> happiness_000.raw -> ... -> disgust_001.raw)\n"
+            << "according to config/recording_config.json, or sequentially (000.raw, 001.raw, ...)\n"
+            << "if no classes are configured.\n"
             << "If config/hot_pixels.json is found (Linux), waits " << MASK_WARMUP_SEC
             << "s at startup, applies\n"
             << "the hot pixel mask once via V4L2, and clears it on exit.\n"
@@ -426,10 +341,11 @@ void print_usage(const char *prog)
             << "Options:\n"
             << "  -t, --time <seconds>     Recording duration per capture in seconds (default: 3.0)\n"
             << "  -d, --dir <directory>    Output directory for .raw files (default: .)\n"
+            << "  -c, --config <path>      Path to recording config JSON (default: config/recording_config.json)\n"
             << "  -h, --help               Show this help message\n"
             << "\n"
             << "Controls while running:\n"
-            << "  Enter                    Start recording the next numbered .raw file\n"
+            << "  Enter                    Start recording the next .raw file\n"
             << "  q + Enter / Ctrl+C       Clear mask (if applied), stop camera, and exit\n"
             << std::endl;
 }
@@ -440,6 +356,7 @@ int main(int argc, char *argv[])
 {
   float recording_duration = 3.0f;
   std::filesystem::path output_dir = ".";
+  std::string recording_config_arg;
 
   // ---- Parse command-line arguments ----
   for (int i = 1; i < argc; ++i)
@@ -469,6 +386,15 @@ int main(int argc, char *argv[])
       }
       output_dir = argv[++i];
     }
+    else if (std::strcmp(argv[i], "-c") == 0 || std::strcmp(argv[i], "--config") == 0)
+    {
+      if (i + 1 >= argc)
+      {
+        std::cerr << "Missing value for -c/--config option." << std::endl;
+        return 1;
+      }
+      recording_config_arg = argv[++i];
+    }
     else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0)
     {
       print_usage(argv[0]);
@@ -483,6 +409,40 @@ int main(int argc, char *argv[])
     {
       std::cerr << "Unexpected positional argument: '" << argv[i] << "'. Use -h for help." << std::endl;
       return 1;
+    }
+  }
+
+  // ---- Load recording configuration ----
+  event_recorder::RecordingConfig recording_config;
+  std::string recording_config_path;
+  if (!recording_config_arg.empty())
+  {
+    recording_config_path = recording_config_arg;
+    std::string cfg_error;
+    if (!event_recorder::load_recording_config(recording_config_path, recording_config, cfg_error))
+    {
+      std::cerr << "[ERROR] Failed to load recording config '" << recording_config_path
+                << "': " << cfg_error << std::endl;
+      return 1;
+    }
+  }
+  else
+  {
+    recording_config_path = event_recorder::resolve_config_file(argv[0], "recording_config.json");
+    if (!recording_config_path.empty())
+    {
+      std::string cfg_error;
+      if (!event_recorder::load_recording_config(recording_config_path, recording_config, cfg_error))
+      {
+        std::cerr << "[ERROR] Failed to load recording config '" << recording_config_path
+                  << "': " << cfg_error << std::endl;
+        return 1;
+      }
+    }
+    else
+    {
+      std::cerr << "[WARN] Recording config not found (config/recording_config.json). "
+                << "Using sequential numeric naming (000.raw, 001.raw, ...)." << std::endl;
     }
   }
 
@@ -543,13 +503,35 @@ int main(int argc, char *argv[])
   std::cout << "[INFO] Sensor geometry: " << sensor_width << " x " << sensor_height << std::endl;
   std::cout << "[INFO] Output directory: " << output_dir << std::endl;
   std::cout << "[INFO] Duration per capture: " << recording_duration << "s" << std::endl;
+  if (!recording_config_path.empty())
+  {
+    std::cout << "[INFO] Recording config: " << recording_config_path << std::endl;
+  }
+  if (!recording_config.classes.empty())
+  {
+    std::cout << "[INFO] Class rotation (" << recording_config.classes.size() << " classes): ";
+    for (size_t i = 0; i < recording_config.classes.size(); ++i)
+    {
+      if (i > 0)
+      {
+        std::cout << " -> ";
+      }
+      std::cout << recording_config.classes[i];
+    }
+    std::cout << std::endl;
+  }
+  else
+  {
+    std::cout << "[INFO] Naming mode: sequential numeric (digits="
+              << recording_config.index_digits << ", start=" << recording_config.start_index << ")" << std::endl;
+  }
 
   // ---- 2. Load hot pixel mask configuration ----
 #ifndef __linux__
   std::cerr << "[WARN] Hot pixel masking is only supported on Linux (V4L2)." << std::endl;
 #else
   std::vector<std::pair<int, int>> hot_pixels;
-  const std::string config_path = resolve_config_path(argv[0]);
+  const std::string config_path = event_recorder::resolve_config_file(argv[0], "hot_pixels.json");
   if (!config_path.empty())
   {
     if (load_hot_pixels(config_path, hot_pixels))
@@ -638,12 +620,24 @@ int main(int argc, char *argv[])
 
   while (!g_interrupted && !stream_error.load())
   {
-    const std::filesystem::path preview_path = get_next_raw_path(output_dir);
+    const event_recorder::RecordingTarget preview_target =
+        event_recorder::get_next_recording_target(output_dir, recording_config);
     flush_stdin_if_tty();
 
-    std::cout << "\n[READY] Next: " << preview_path.string()
-              << " | Press Enter to record (" << recording_duration
-              << "s), 'q' + Enter to quit: " << std::flush;
+    if (preview_target.class_count > 0)
+    {
+      std::cout << "\n[READY] Class: " << preview_target.class_name
+                << " (" << (preview_target.class_index + 1) << "/" << preview_target.class_count << ")"
+                << " | Next: " << preview_target.path.string()
+                << " | Press Enter to record (" << recording_duration
+                << "s), 'q' + Enter to quit: " << std::flush;
+    }
+    else
+    {
+      std::cout << "\n[READY] Next: " << preview_target.path.string()
+                << " | Press Enter to record (" << recording_duration
+                << "s), 'q' + Enter to quit: " << std::flush;
+    }
 
     std::string line;
     if (!std::getline(std::cin, line))
@@ -676,14 +670,25 @@ int main(int argc, char *argv[])
     }
 
     // Re-scan right before recording to ensure no existing file is overwritten
-    const std::filesystem::path output_path = get_next_raw_path(output_dir);
+    const event_recorder::RecordingTarget target =
+        event_recorder::get_next_recording_target(output_dir, recording_config);
+    const std::filesystem::path &output_path = target.path;
     if (!i_events_stream->log_raw_data(output_path.string()))
     {
       std::cerr << "[ERROR] Failed to open RAW output file: " << output_path << std::endl;
       continue;
     }
 
-    std::cout << "[REC] Recording " << output_path.string() << " (" << recording_duration << "s)..." << std::endl;
+    if (target.class_count > 0)
+    {
+      std::cout << "[REC] Recording [" << target.class_name << "] "
+                << output_path.string() << " (" << recording_duration << "s)..." << std::endl;
+    }
+    else
+    {
+      std::cout << "[REC] Recording " << output_path.string()
+                << " (" << recording_duration << "s)..." << std::endl;
+    }
     const auto rec_start = std::chrono::steady_clock::now();
 
     while (!g_interrupted && !stream_error.load())

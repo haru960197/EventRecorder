@@ -35,14 +35,41 @@ cmake --build . --config Release
 # Save recordings into a specific directory
 ./build/event_recorder -d ./recordings
 
+# Use a custom recording config file
+./build/event_recorder -c ./config/custom_recording_config.json
+
 # Show help
 ./build/event_recorder -h
 ```
 
-The program keeps the camera open via Metavision HAL and records EVT3 `.raw` files sequentially:
+The program keeps the camera open via Metavision HAL and records EVT3 `.raw` files sequentially in class rotation order according to `config/recording_config.json`:
 
-- **Enter**: Record the next numbered file (`000.raw`, `001.raw`, ...). The next index is automatically determined from existing numeric `.raw` files in the output directory (`max + 1`).
+- **Enter**: Record the next file in rotation (`disgust_000.raw` -> `happiness_000.raw` -> `others_000.raw` -> `repression_000.raw` -> `surprise_000.raw` -> `disgust_001.raw` -> ...). The next class and index are automatically determined from existing `.raw` files in the output directory.
 - **`q` + Enter** or **`Ctrl+C`**: Clear the hot pixel mask (if applied), stop the camera stream, and exit safely.
+
+#### Recording Configuration (`config/recording_config.json`)
+
+The class list and filename format are configurable via `config/recording_config.json` (or via `-c` / `--config`):
+
+```json
+{
+  "classes": [
+    "disgust",
+    "happiness",
+    "others",
+    "repression",
+    "surprise"
+  ],
+  "index_digits": 3,
+  "start_index": 0,
+  "separator": "_"
+}
+```
+
+- `classes`: Ordered list of class names to rotate through. Set to `[]` to fall back to sequential numeric naming (`000.raw`, `001.raw`, ...).
+- `index_digits`: Zero-padding width for the sequence index (`1` to `10`, default: `3`).
+- `start_index`: Starting sequence index (`>= 0`, default: `0`).
+- `separator`: Delimiter between class name and index (default: `"_"`).
 
 #### Hot Pixel Masking
 
