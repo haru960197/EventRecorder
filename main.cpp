@@ -339,7 +339,7 @@ void print_usage(const char *prog)
             << "the hot pixel mask once via V4L2, and clears it on exit.\n"
             << "\n"
             << "Options:\n"
-            << "  -t, --time <seconds>     Recording duration per capture in seconds (default: 3.0)\n"
+            << "  -t, --time <seconds>     Recording duration per capture in seconds (default: 2.5)\n"
             << "  -d, --dir <directory>    Output directory for .raw files (default: .)\n"
             << "  -c, --config <path>      Path to recording config JSON (default: config/recording_config.json)\n"
             << "  -h, --help               Show this help message\n"
@@ -354,7 +354,7 @@ void print_usage(const char *prog)
 
 int main(int argc, char *argv[])
 {
-  float recording_duration = 3.0f;
+  float recording_duration = 2.5f;
   std::filesystem::path output_dir = ".";
   std::string recording_config_arg;
 

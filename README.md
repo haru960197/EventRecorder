@@ -26,7 +26,7 @@ cmake --build . --config Release
 ### 3. Run
 
 ```bash
-# Start interactive continuous recording (default: 3.0 seconds per capture, output to current directory)
+# Start interactive continuous recording (default: 2.5 seconds per capture, output to current directory)
 ./build/event_recorder
 
 # Record 5 seconds per capture
