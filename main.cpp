@@ -325,6 +325,107 @@ void flush_stdin_if_tty()
 #endif
 }
 
+enum class StatusBannerKind
+{
+  Success,
+  Warning,
+  Error,
+};
+
+bool should_use_color(bool is_stderr)
+{
+#ifdef __linux__
+  if (isatty(is_stderr ? STDERR_FILENO : STDOUT_FILENO) == 0)
+  {
+    return false;
+  }
+  const char *no_color = std::getenv("NO_COLOR");
+  if (no_color != nullptr && no_color[0] != '\0')
+  {
+    return false;
+  }
+  const char *term = std::getenv("TERM");
+  if (term != nullptr && std::strcmp(term, "dumb") == 0)
+  {
+    return false;
+  }
+  return true;
+#else
+  (void)is_stderr;
+  return false;
+#endif
+}
+
+std::string truncate_for_display(const std::string &text, size_t max_len = 40)
+{
+  if (text.size() <= max_len)
+  {
+    return text;
+  }
+  if (max_len <= 3)
+  {
+    return text.substr(0, max_len);
+  }
+  return text.substr(0, max_len - 3) + "...";
+}
+
+void print_status_banner(std::ostream &os,
+                         bool is_stderr,
+                         StatusBannerKind kind,
+                         const std::vector<std::string> &lines)
+{
+  static constexpr const char *kCircleIcon[5] = {
+      "  #####  ",
+      " ##   ## ",
+      " ##   ## ",
+      " ##   ## ",
+      "  #####  ",
+  };
+  static constexpr const char *kCrossIcon[5] = {
+      " ##   ## ",
+      "  ## ##  ",
+      "   ###   ",
+      "  ## ##  ",
+      " ##   ## ",
+  };
+  static constexpr const char *kDivider =
+      "============================================================";
+
+  const char *const *icon = (kind == StatusBannerKind::Success) ? kCircleIcon : kCrossIcon;
+
+  const char *color = "";
+  const char *reset = "";
+  if (should_use_color(is_stderr))
+  {
+    switch (kind)
+    {
+    case StatusBannerKind::Success:
+      color = "\033[1;32m";
+      break;
+    case StatusBannerKind::Warning:
+      color = "\033[1;33m";
+      break;
+    case StatusBannerKind::Error:
+      color = "\033[1;31m";
+      break;
+    }
+    reset = "\033[0m";
+  }
+
+  os << "\n\n"
+     << color << kDivider << reset << '\n';
+  for (size_t i = 0; i < 5; ++i)
+  {
+    os << color << icon[i] << reset;
+    if (i < lines.size() && !lines[i].empty())
+    {
+      os << "   " << color << lines[i] << reset;
+    }
+    os << '\n';
+  }
+  os << color << kDivider << reset << std::endl;
+}
+
 void print_usage(const char *prog)
 {
   std::cout << "Usage: " << prog << " [OPTIONS]\n"
@@ -665,7 +766,12 @@ int main(int argc, char *argv[])
     }
     if (!cmd.empty())
     {
-      std::cout << "[INFO] Unknown input '" << cmd << "'. Press Enter to record or 'q' + Enter to quit." << std::endl;
+      print_status_banner(std::cout, false, StatusBannerKind::Warning, {
+          "[WARN] Unknown input: '" + truncate_for_display(cmd) + "'",
+          "Recording was NOT started.",
+          "Press Enter to record,",
+          "or 'q' + Enter to quit.",
+      });
       continue;
     }
 
@@ -675,7 +781,12 @@ int main(int argc, char *argv[])
     const std::filesystem::path &output_path = target.path;
     if (!i_events_stream->log_raw_data(output_path.string()))
     {
-      std::cerr << "[ERROR] Failed to open RAW output file: " << output_path << std::endl;
+      print_status_banner(std::cerr, true, StatusBannerKind::Error, {
+          "[ERROR] Recording FAILED!",
+          "Failed to open RAW output file.",
+          "File : " + output_path.string(),
+          "Check disk space and permissions.",
+      });
       continue;
     }
 
@@ -702,24 +813,60 @@ int main(int argc, char *argv[])
     }
 
     i_events_stream->stop_log_raw_data();
-    ++recorded_count;
+    const bool interrupted = (g_interrupted != 0);
+    const bool had_stream_error = stream_error.load();
 
     std::error_code size_ec;
     const auto file_size = std::filesystem::file_size(output_path, size_ec);
-    if (!size_ec)
-    {
-      std::cout << "[DONE] Saved: " << output_path.string() << " (" << file_size << " bytes)" << std::endl;
-    }
-    else
-    {
-      std::cout << "[DONE] Saved: " << output_path.string() << std::endl;
-    }
+    const std::string size_str = !size_ec ? (std::to_string(file_size) + " bytes") : "unknown";
 
-    if (g_interrupted)
+    if (had_stream_error)
     {
-      std::cout << "[INFO] Interrupted during recording. Stopping..." << std::endl;
+      print_status_banner(std::cerr, true, StatusBannerKind::Error, {
+          "[ERROR] Recording FAILED (stream error)!",
+          "File : " + output_path.string(),
+          "Size : " + size_str + " (incomplete)",
+          "Event stream ended unexpectedly.",
+      });
       break;
     }
+
+    if (interrupted)
+    {
+      print_status_banner(std::cerr, true, StatusBannerKind::Error, {
+          "[ERROR] Recording INTERRUPTED!",
+          "File : " + output_path.string(),
+          "Size : " + size_str + " (incomplete)",
+          "Stopped before target duration.",
+          "Exiting...",
+      });
+      break;
+    }
+
+    if (size_ec || file_size == 0)
+    {
+      print_status_banner(std::cerr, true, StatusBannerKind::Error, {
+          "[ERROR] Recording FAILED!",
+          "File : " + output_path.string(),
+          size_ec ? "Reason: Could not verify saved file." : "Size : 0 bytes (no data written)",
+          "Please retry this capture.",
+      });
+      continue;
+    }
+
+    ++recorded_count;
+    std::vector<std::string> done_lines;
+    done_lines.emplace_back("[DONE] Saved!");
+    if (target.class_count > 0)
+    {
+      done_lines.emplace_back("Class: " + target.class_name + " (" +
+                              std::to_string(target.class_index + 1) + "/" +
+                              std::to_string(target.class_count) + ")");
+    }
+    done_lines.emplace_back("File : " + output_path.string());
+    done_lines.emplace_back("Size : " + std::to_string(file_size) + " bytes");
+    done_lines.emplace_back("Count: " + std::to_string(recorded_count));
+    print_status_banner(std::cout, false, StatusBannerKind::Success, done_lines);
   }
 
   // ---- 6. Clear mask on exit and stop stream ----
