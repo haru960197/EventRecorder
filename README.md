@@ -45,6 +45,7 @@ cmake --build . --config Release
 The program keeps the camera open via Metavision HAL and records EVT3 `.raw` files sequentially in class rotation order according to `config/recording_config.json`:
 
 - **Enter**: Record the next file in rotation (`disgust_000.raw` -> `happiness_000.raw` -> `others_000.raw` -> `repression_000.raw` -> `surprise_000.raw` -> `disgust_001.raw` -> ...). The next class and index are automatically determined from existing `.raw` files in the output directory.
+- **`/` + Enter**: Delete the most recently recorded `.raw` file in the current session and return to the waiting state for that trial (can be entered using `/` and Enter on a standard keyboard or numpad).
 - **`q` + Enter** or **`Ctrl+C`**: Clear the hot pixel mask (if applied), stop the camera stream, and exit safely.
 
 #### Recording Configuration (`config/recording_config.json`)
@@ -71,7 +72,7 @@ The class list and filename format are configurable via `config/recording_config
 - `index_digits`: Zero-padding width for the sequence index (`1` to `10`, default: `3`).
 - `start_index`: Starting sequence index (`>= 0`, default: `0`).
 - `separator`: Delimiter between class name and index (default: `"_"`).
-- `total_trials`: Total number of trials to record (`>= 0`, default: `0` = unlimited). When > 0, displays progress (`====  1/75 ====`) before each capture and prints `==== FINISH ====` and exits automatically once completed.
+- `total_trials`: Total number of trials to record (`>= 0`, default: `0` = unlimited). When > 0, displays progress (`====  1/75 ====`) before each capture. Once all trials are completed, prints `==== FINISH ====` and waits for `q` + Enter to exit (or `/` + Enter to redo the final trial).
 
 #### Hot Pixel Masking
 

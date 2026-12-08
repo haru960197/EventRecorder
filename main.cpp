@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -454,6 +455,67 @@ void print_finish_banner()
   std::cout << "\n" << yellow << "==== FINISH ====" << reset << std::endl;
 }
 
+struct LastRecording
+{
+  std::filesystem::path path;
+  std::string class_name;
+  long long trial_number = 0;
+};
+
+bool execute_redo(std::optional<LastRecording> &last_recording, size_t &recorded_count)
+{
+  if (!last_recording.has_value())
+  {
+    print_status_banner(std::cout, false, StatusBannerKind::Warning, {
+        "[WARN] No previous recording to redo.",
+        "Only the immediately preceding capture",
+        "in this session can be redone.",
+    });
+    return false;
+  }
+
+  const LastRecording prev = *last_recording;
+  std::error_code rm_ec;
+  const bool removed = std::filesystem::remove(prev.path, rm_ec);
+  if (rm_ec)
+  {
+    print_status_banner(std::cerr, true, StatusBannerKind::Error, {
+        "[ERROR] Redo FAILED!",
+        "Could not delete previous file.",
+        "File : " + prev.path.string(),
+        "Reason: " + rm_ec.message(),
+    });
+    return false;
+  }
+
+  last_recording.reset();
+  if (removed)
+  {
+    if (recorded_count > 0)
+    {
+      --recorded_count;
+    }
+    std::vector<std::string> redo_lines;
+    redo_lines.emplace_back("[REDO] Deleted previous capture!");
+    if (!prev.class_name.empty())
+    {
+      redo_lines.emplace_back("Class: " + prev.class_name);
+    }
+    redo_lines.emplace_back("File : " + prev.path.string());
+    redo_lines.emplace_back("Returning to trial " + std::to_string(prev.trial_number) + ".");
+    print_status_banner(std::cout, false, StatusBannerKind::Warning, redo_lines);
+  }
+  else
+  {
+    std::vector<std::string> redo_lines;
+    redo_lines.emplace_back("[REDO] Previous file already missing.");
+    redo_lines.emplace_back("File : " + prev.path.string());
+    redo_lines.emplace_back("Returning to trial " + std::to_string(prev.trial_number) + ".");
+    print_status_banner(std::cout, false, StatusBannerKind::Warning, redo_lines);
+  }
+  return true;
+}
+
 void print_usage(const char *prog)
 {
   std::cout << "Usage: " << prog << " [OPTIONS]\n"
@@ -475,6 +537,7 @@ void print_usage(const char *prog)
             << "\n"
             << "Controls while running:\n"
             << "  Enter                    Start recording the next .raw file\n"
+            << "  / + Enter                Delete the previous .raw file and redo that trial\n"
             << "  q + Enter / Ctrl+C       Clear mask (if applied), stop camera, and exit\n"
             << std::endl;
 }
@@ -749,28 +812,101 @@ int main(int argc, char *argv[])
 
   // ---- 5. Interactive continuous recording loop ----
   size_t recorded_count = 0;
+  std::optional<LastRecording> last_recording;
+  bool finish_banner_shown = false;
   const auto target_duration = std::chrono::duration<float>(recording_duration);
 
   while (!g_interrupted && !stream_error.load())
   {
     const event_recorder::RecordingTarget preview_target =
         event_recorder::get_next_recording_target(output_dir, recording_config);
-    if (recording_config.total_trials > 0 && preview_target.trial_number > recording_config.total_trials)
+    const bool trials_completed =
+        (recording_config.total_trials > 0 && preview_target.trial_number > recording_config.total_trials);
+
+    if (trials_completed)
     {
-      if (recorded_count == 0)
+      if (!last_recording.has_value())
       {
-        std::cout << "[INFO] Target total trials (" << recording_config.total_trials
-                  << ") already reached." << std::endl;
+        if (recorded_count == 0)
+        {
+          std::cout << "[INFO] Target total trials (" << recording_config.total_trials
+                    << ") already reached." << std::endl;
+        }
+        print_finish_banner();
+        break;
       }
-      print_finish_banner();
-      break;
+
+      if (!finish_banner_shown)
+      {
+        print_finish_banner();
+        finish_banner_shown = true;
+      }
+      flush_stdin_if_tty();
+
+      std::cout << "[FINISH] All " << recording_config.total_trials
+                << " trial(s) completed | 'q' + Enter: quit | '/' + Enter: redo "
+                << std::flush;
+
+      std::string line;
+      if (!std::getline(std::cin, line))
+      {
+        if (g_interrupted)
+        {
+          std::cout << "\n[INFO] Interrupted." << std::endl;
+        }
+        else
+        {
+          std::cout << "\n[INFO] Input stream closed. Exiting." << std::endl;
+        }
+        break;
+      }
+
+      if (g_interrupted || stream_error.load())
+      {
+        break;
+      }
+
+      const std::string cmd = trim_whitespace(line);
+      if (cmd == "q" || cmd == "Q")
+      {
+        break;
+      }
+      if (cmd == "/")
+      {
+        if (execute_redo(last_recording, recorded_count))
+        {
+          finish_banner_shown = false;
+        }
+        continue;
+      }
+      if (cmd.empty())
+      {
+        print_status_banner(std::cout, false, StatusBannerKind::Warning, {
+            "[WARN] All trials are already completed.",
+            "Press 'q' + Enter to quit,",
+            "or '/' + Enter to redo the last capture.",
+        });
+        continue;
+      }
+      print_status_banner(std::cout, false, StatusBannerKind::Warning, {
+          "[WARN] Unknown input: '" + truncate_for_display(cmd) + "'",
+          "Press 'q' + Enter to quit,",
+          "or '/' + Enter to redo the last capture.",
+      });
+      continue;
     }
+
+    finish_banner_shown = false;
     flush_stdin_if_tty();
 
     print_trial_header(preview_target.trial_number, recording_config.total_trials);
     std::cout << "[READY] Next: " << preview_target.path.string()
-              << " | Press Enter to record (" << recording_duration
-              << "s) " << std::flush;
+              << " | Press Enter to record (" << recording_duration << "s)";
+    if (last_recording.has_value())
+    {
+      std::cout << " | '/' + Enter: redo";
+    }
+    std::cout << " " << std::flush;
 
     std::string line;
     if (!std::getline(std::cin, line))
@@ -796,13 +932,18 @@ int main(int argc, char *argv[])
     {
       break;
     }
+    if (cmd == "/")
+    {
+      execute_redo(last_recording, recorded_count);
+      continue;
+    }
     if (!cmd.empty())
     {
       print_status_banner(std::cout, false, StatusBannerKind::Warning, {
           "[WARN] Unknown input: '" + truncate_for_display(cmd) + "'",
           "Recording was NOT started.",
           "Press Enter to record,",
-          "or 'q' + Enter to quit.",
+          "'/' + Enter to redo, or 'q' + Enter to quit.",
       });
       continue;
     }
@@ -887,6 +1028,7 @@ int main(int argc, char *argv[])
     }
 
     ++recorded_count;
+    last_recording = LastRecording{output_path, target.class_name, target.trial_number};
     std::vector<std::string> done_lines;
     done_lines.emplace_back("[DONE] Saved!");
     if (target.class_count > 0)
@@ -899,12 +1041,6 @@ int main(int argc, char *argv[])
     done_lines.emplace_back("Size : " + std::to_string(file_size) + " bytes");
     done_lines.emplace_back("Count: " + std::to_string(recorded_count));
     print_status_banner(std::cout, false, StatusBannerKind::Success, done_lines);
-
-    if (recording_config.total_trials > 0 && target.trial_number >= recording_config.total_trials)
-    {
-      print_finish_banner();
-      break;
-    }
   }
 
   // ---- 6. Clear mask on exit and stop stream ----
