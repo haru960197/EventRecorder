@@ -389,7 +389,7 @@ void print_status_banner(std::ostream &os,
       " ##   ## ",
   };
   static constexpr const char *kDivider =
-      "============================================================";
+      "==============================";
 
   const char *const *icon = (kind == StatusBannerKind::Success) ? kCircleIcon : kCrossIcon;
 
@@ -424,6 +424,34 @@ void print_status_banner(std::ostream &os,
     os << '\n';
   }
   os << color << kDivider << reset << std::endl;
+}
+
+void print_trial_header(long long trial_number, long long total_trials)
+{
+  const bool use_color = should_use_color(false);
+  const char *green = use_color ? "\033[1;32m" : "";
+  const char *reset = use_color ? "\033[0m" : "";
+
+  if (total_trials > 0)
+  {
+    const std::string current_str = std::to_string(trial_number);
+    const std::string total_str = std::to_string(total_trials);
+    const size_t pad = (current_str.size() < total_str.size()) ? (total_str.size() - current_str.size()) : 0;
+    std::cout << "\n==== " << std::string(pad, ' ') << green << current_str << "/" << total_str << reset << " ====\n";
+  }
+  else
+  {
+    std::cout << "\n==== " << green << trial_number << reset << " ====\n";
+  }
+}
+
+void print_finish_banner()
+{
+  const bool use_color = should_use_color(false);
+  const char *yellow = use_color ? "\033[1;33m" : "";
+  const char *reset = use_color ? "\033[0m" : "";
+
+  std::cout << "\n" << yellow << "==== FINISH ====" << reset << std::endl;
 }
 
 void print_usage(const char *prog)
@@ -626,6 +654,10 @@ int main(int argc, char *argv[])
     std::cout << "[INFO] Naming mode: sequential numeric (digits="
               << recording_config.index_digits << ", start=" << recording_config.start_index << ")" << std::endl;
   }
+  if (recording_config.total_trials > 0)
+  {
+    std::cout << "[INFO] Total trials: " << recording_config.total_trials << std::endl;
+  }
 
   // ---- 2. Load hot pixel mask configuration ----
 #ifndef __linux__
@@ -723,22 +755,22 @@ int main(int argc, char *argv[])
   {
     const event_recorder::RecordingTarget preview_target =
         event_recorder::get_next_recording_target(output_dir, recording_config);
+    if (recording_config.total_trials > 0 && preview_target.trial_number > recording_config.total_trials)
+    {
+      if (recorded_count == 0)
+      {
+        std::cout << "[INFO] Target total trials (" << recording_config.total_trials
+                  << ") already reached." << std::endl;
+      }
+      print_finish_banner();
+      break;
+    }
     flush_stdin_if_tty();
 
-    if (preview_target.class_count > 0)
-    {
-      std::cout << "\n[READY] Class: " << preview_target.class_name
-                << " (" << (preview_target.class_index + 1) << "/" << preview_target.class_count << ")"
-                << " | Next: " << preview_target.path.string()
-                << " | Press Enter to record (" << recording_duration
-                << "s), 'q' + Enter to quit: " << std::flush;
-    }
-    else
-    {
-      std::cout << "\n[READY] Next: " << preview_target.path.string()
-                << " | Press Enter to record (" << recording_duration
-                << "s), 'q' + Enter to quit: " << std::flush;
-    }
+    print_trial_header(preview_target.trial_number, recording_config.total_trials);
+    std::cout << "[READY] Next: " << preview_target.path.string()
+              << " | Press Enter to record (" << recording_duration
+              << "s) " << std::flush;
 
     std::string line;
     if (!std::getline(std::cin, line))
@@ -867,6 +899,12 @@ int main(int argc, char *argv[])
     done_lines.emplace_back("Size : " + std::to_string(file_size) + " bytes");
     done_lines.emplace_back("Count: " + std::to_string(recorded_count));
     print_status_banner(std::cout, false, StatusBannerKind::Success, done_lines);
+
+    if (recording_config.total_trials > 0 && target.trial_number >= recording_config.total_trials)
+    {
+      print_finish_banner();
+      break;
+    }
   }
 
   // ---- 6. Clear mask on exit and stop stream ----

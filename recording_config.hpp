@@ -20,6 +20,7 @@ struct RecordingConfig
   int index_digits = 3;
   long long start_index = 0;
   std::string separator = "_";
+  long long total_trials = 0;
 };
 
 struct RecordingTarget
@@ -29,6 +30,7 @@ struct RecordingTarget
   size_t class_index = 0;
   size_t class_count = 0;
   long long sequence_index = 0;
+  long long trial_number = 1;
 };
 
 inline bool is_all_ascii_digits(const std::string &str)
@@ -182,6 +184,19 @@ public:
           return fail("'separator' must not contain '/', '\\', or NUL characters", error_msg);
         }
         out.separator = std::move(sep);
+      }
+      else if (key == "total_trials")
+      {
+        long long val = 0;
+        if (!parse_integer(val, error_msg))
+        {
+          return false;
+        }
+        if (val < 0)
+        {
+          return fail("'total_trials' must be a non-negative integer", error_msg);
+        }
+        out.total_trials = val;
       }
       else
       {
@@ -729,6 +744,7 @@ inline RecordingTarget get_next_recording_target(const std::filesystem::path &ou
     target.class_index = 0;
     target.class_count = 0;
     target.sequence_index = next_index;
+    target.trial_number = (next_index - base_start) + 1;
     return target;
   }
 
@@ -827,6 +843,7 @@ inline RecordingTarget get_next_recording_target(const std::filesystem::path &ou
     target.class_index = cls_idx;
     target.class_count = class_count;
     target.sequence_index = seq_idx;
+    target.trial_number = slot + 1;
     return target;
   };
 

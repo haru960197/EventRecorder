@@ -62,7 +62,8 @@ The class list and filename format are configurable via `config/recording_config
   ],
   "index_digits": 3,
   "start_index": 0,
-  "separator": "_"
+  "separator": "_",
+  "total_trials": 75
 }
 ```
 
@@ -70,6 +71,7 @@ The class list and filename format are configurable via `config/recording_config
 - `index_digits`: Zero-padding width for the sequence index (`1` to `10`, default: `3`).
 - `start_index`: Starting sequence index (`>= 0`, default: `0`).
 - `separator`: Delimiter between class name and index (default: `"_"`).
+- `total_trials`: Total number of trials to record (`>= 0`, default: `0` = unlimited). When > 0, displays progress (`====  1/75 ====`) before each capture and prints `==== FINISH ====` and exits automatically once completed.
 
 #### Hot Pixel Masking
 
